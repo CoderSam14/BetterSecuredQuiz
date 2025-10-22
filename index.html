@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Strict Secure Quiz — Hybrid Lock</title>
+  <style>
+    html,body{height:100%;width:100%;margin:0;padding:0;background:#000;font-family:Inter, Arial, sans-serif;overflow:hidden}
+    iframe{width:100%;height:100%;border:0;display:none}
+    #overlay{
+      position:fixed;inset:0;background:#000;z-index:99999;display:flex;flex-direction:column;
+      justify-content:center;align-items:center;color:#fff;padding:24px;text-align:center;
+    }
+    #overlay h1{margin:0 0 12px;font-size:22px}
+    #overlay p{margin:8px 0;color:#ddd}
+    button{font-size:16px;padding:12px 20px;border-radius:10px;border:0;cursor:pointer;margin:8px}
+    #startBtn{background:#0b9d58;color:#fff}
+    .small{font-size:12px;color:#aaa;margin-top:8px}
+
+    *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+    body{-webkit-user-drag:none;user-drag:none}
+    ::-webkit-scrollbar{display:none}
+    ::selection{background:transparent}::-moz-selection{background:transparent}
+    img{-webkit-user-drag:none;user-drag:none;pointer-events:none}
+  </style>
+</head>
+<body>
+
+  <div id="overlay">
+    <h1 id="overlayText">Click Start to Begin Quiz</h1>
+    <div><button id="startBtn">Start Quiz</button></div>
+    <p class="small">This page enforces fullscreen & focus. Tampering will block you.</p>
+  </div>
+
+  <iframe id="quizFrame" src="https://vitapcolab129.examly.io/login" title="Quiz"></iframe>
+
+  <script>
+  (function(){
+    'use strict';
+
+    const overlay = document.getElementById('overlay');
+    const overlayText = document.getElementById('overlayText');
+    const startBtn = document.getElementById('startBtn');
+    const quizFrame = document.getElementById('quizFrame');
+
+    const LOCK_KEY = 'quiz_lock_v2';
+    const LOCK_MINUTES = 30;
+    const NORMAL_MAX = 3; // 3 chances for non-devtools violations
+
+    let normalViolations = 0;
+    let LOCKED = false;
+
+    function setLock(reason){
+      const lock = { reason, expiry: Date.now() + LOCK_MINUTES*60*1000 };
+      try { localStorage.setItem(LOCK_KEY, JSON.stringify(lock)); } catch {}
+      applyLock(lock);
+    }
+    function readLock(){
+      try {
+        const raw = localStorage.getItem(LOCK_KEY);
+        if (!raw) return null;
+        const o = JSON.parse(raw);
+        if (Date.now() > o.expiry) { localStorage.removeItem(LOCK_KEY); return null; }
+        return o;
+      } catch { return null; }
+    }
+    function applyLock(lock){
+      LOCKED = true;
+      quizFrame.style.display = 'none';
+      startBtn.style.display = 'none';
+      overlay.style.display = 'flex';
+      overlayText.innerText = `❌ Blocked: ${lock.reason}\nLocked until ${new Date(lock.expiry).toLocaleString()}`;
+      stopWatchdogs();
+    }
+
+    function block(reason, isDevtools=false){
+      if (LOCKED) return;
+
+      if (isDevtools) {
+        // instant block
+        setLock(reason || 'DevTools detected');
+      } else {
+        // give up to NORMAL_MAX strikes
+        normalViolations++;
+        if (normalViolations >= NORMAL_MAX) {
+          setLock(reason || 'Too many violations');
+        } else {
+          // Show warning but let them resume
+          quizFrame.style.display = 'none';
+          overlay.style.display = 'flex';
+          overlayText.innerText = `⚠️ ${reason}\n(${normalViolations}/${NORMAL_MAX})\nClick Start to continue.`;
+          startBtn.style.display = 'inline-block';
+        }
+      }
+    }
+
+    // Already locked?
+    const existing = readLock();
+    if (existing) { applyLock(existing); return; }
+
+    // ===== Always-on DevTools detectors
+    // Window size heuristic
+    setInterval(() => {
+      const gapH = Math.abs(window.outerHeight - window.innerHeight);
+      const gapW = Math.abs(window.outerWidth - window.innerWidth);
+      if (gapH > 160 || gapW > 160) block('DevTools window detected', true);
+    }, 1200);
+
+    // Timing probe
+    setInterval(() => {
+      const t0 = performance.now();
+      Function.prototype.toString.call(function(){});
+      const dt = performance.now() - t0;
+      if (dt > 175) block('DevTools timing anomaly', true);
+    }, 2000);
+
+    // Console probe
+    const probe = /./;
+    probe.toString = function(){ block('Console opened', true); return ''; };
+    console.log('%c', probe);
+
+    // Key combos
+    window.addEventListener('keydown', (e) => {
+      const k = (e.key||'').toLowerCase();
+      const dev = e.key==='F12'
+        || (e.ctrlKey&&e.shiftKey&&['i','j','c','k'].includes(k))
+        || (e.ctrlKey&&k==='u')
+        || (e.metaKey&&e.altKey&&k==='i');
+      const closeOrRefresh = (e.ctrlKey&&(k==='w'||k==='q'||k==='r')) || k==='f5' || (e.metaKey&&(k==='w'||k==='q'||k==='r'));
+      if (dev) { e.preventDefault(); e.stopPropagation(); block('DevTools shortcut', true); }
+      else if (closeOrRefresh) { e.preventDefault(); e.stopPropagation(); block('Close/Refresh shortcut'); }
+    }, true);
+
+    // Context menu
+    document.addEventListener('contextmenu', e => { e.preventDefault(); block('Right-click'); }, true);
+
+    // ===== Watchdog (after Start)
+    let rafId = null, lastPerf = performance.now(), fsGraceUntil=0;
+    const CONFIG = { fullscreenRequired:true, fullscreenGraceMs:3500, perfGapMs:2000 };
+
+    function ensureFullscreen(){
+      return document.fullscreenElement || document.webkitFullscreenElement ||
+             document.mozFullScreenElement || document.msFullscreenElement ||
+             (Math.abs(window.innerHeight-screen.availHeight)<=1 && Math.abs(window.innerWidth-screen.availWidth)<=1);
+    }
+
+    function watchdogLoop(){
+      try {
+        if (quizFrame.style.display==='block'){
+          if (!document.hasFocus()) block('Lost focus');
+          if (document.visibilityState!=='visible') block('Tab hidden');
+          if (!ensureFullscreen()){
+            if (!fsGraceUntil) fsGraceUntil=Date.now()+CONFIG.fullscreenGraceMs;
+            if (Date.now()>fsGraceUntil) block('Fullscreen exited');
+          } else fsGraceUntil=0;
+          const now=performance.now();
+          if (now-lastPerf>CONFIG.perfGapMs) block('Performance gap (backgrounded)');
+          lastPerf=now;
+        }
+      } catch { block('Watchdog tampering'); }
+      rafId=requestAnimationFrame(watchdogLoop);
+    }
+    function startWatchdogs(){ if (!rafId) rafId=requestAnimationFrame(watchdogLoop); }
+    function stopWatchdogs(){ if (rafId) cancelAnimationFrame(rafId); rafId=null; }
+
+    // ===== Start quiz
+    startBtn.addEventListener('click', ()=>{
+      if (LOCKED) return;
+      const rfs=document.documentElement.requestFullscreen||document.documentElement.webkitRequestFullscreen||document.documentElement.mozRequestFullScreen;
+      if (rfs) try{ rfs.call(document.documentElement); }catch{}
+      overlay.style.display='none';
+      quizFrame.style.display='block';
+      setTimeout(startWatchdogs,300);
+    });
+
+    // Initial overlay
+    overlay.style.display='flex';
+
+  })();
+  </script>
+</body>
+</html>
